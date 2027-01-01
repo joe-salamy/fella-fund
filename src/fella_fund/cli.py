@@ -6,6 +6,7 @@ import argparse
 import subprocess
 import sys
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import config, newsletter, prices, report, site
@@ -77,12 +78,15 @@ def cmd_email(args) -> None:
             sys.exit("No completed month to report on yet.")
         sent = newsletter.already_sent(email["month"])
         if sent and not args.force:
-            sys.exit(f"Newsletter for {email['month']} already went out at {sent}; use --force to resend.")
+            msg = f"Newsletter for {email['month']} already went out at {sent}; use --force to resend."
+            if args.cmd != "monthly":
+                sys.exit(msg)
+            print(msg)  # a repeat of the monthly run still has to build and publish
+            return
         if not secrets.recipients:
             sys.exit("No recipients in the secrets file.")
-        newsletter.send(email, secrets, secrets.recipients)
-        newsletter.mark_sent(email["month"])
-        print(f"Sent to {len(secrets.recipients)} recipients.")
+        refused = newsletter.send(email, secrets, secrets.recipients, email["month"])
+        print(f"Sent to {sum(r not in refused for r in secrets.recipients)} recipients.")
     else:
         print("Dry run: nothing sent (use --to-me to test, --send for real).")
 
@@ -188,14 +192,26 @@ def cmd_job_end(args) -> None:
 
 def cmd_alert(args) -> None:
     """Email the manager that a scheduled run failed (used by the systemd OnFailure unit)."""
-    secrets = config.load_secrets()
     log = subprocess.run(
         ["journalctl", "--user", "-u", args.unit, "-n", "60", "--no-pager"],
         capture_output=True, text=True,
     ).stdout
-    newsletter.send_plain(secrets, secrets.alert_to, f"Fella Fund: {args.unit} failed",
-                          f"The scheduled job {args.unit} failed on {datetime.now():%Y-%m-%d %H:%M}.\n\n{log}")
-    print(f"Alert sent to {secrets.alert_to}.")
+    subject = f"Fella Fund: {args.unit} failed"
+    intro = f"The scheduled job {args.unit} failed on {datetime.now():%Y-%m-%d %H:%M}."
+    try:
+        secrets = config.load_secrets()
+        newsletter.send_plain(secrets, secrets.alert_to, subject, f"{intro}\n\n{log}")
+        print(f"Alert sent to {secrets.alert_to}.")
+    except (OSError, ValueError, KeyError) as e:  # smtplib's errors; a missing or malformed secrets file
+        # The newsletter uses the same mailbox, so its own failures often land here.
+        # joe-inbox has its own mailbox and retries.
+        why = f"{type(e).__name__}: {e}"  # not repr: a decode error's repr holds the whole secrets file
+        print(f"Alert email failed ({why}); using joe-inbox.")
+        subprocess.run(
+            [Path.home() / "go/bin/joe-inbox", "send", "-from", "fella-fund", "-title", subject],
+            input=f"{intro}\n\nThe alert email failed too: `{why}`\n\n```\n{log}```\n",
+            text=True, check=True,
+        )
 
 
 def main(argv: list[str] | None = None) -> None:

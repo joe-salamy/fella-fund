@@ -122,15 +122,24 @@ def _message(email: dict, secrets: Secrets, recipients: list[str]) -> EmailMessa
     return msg
 
 
-def send(email: dict, secrets: Secrets, recipients: list[str]) -> None:
-    """Send one message; recipients go on the envelope only (BCC), never in headers."""
+def send(email: dict, secrets: Secrets, recipients: list[str], month: str | None = None) -> dict:
+    """Send one message; recipients go on the envelope only (BCC), never in headers.
+
+    Records `month` as sent once the server has the message. Returns the refused recipients.
+    """
     if not secrets.smtp_password:
         raise RuntimeError("No Gmail app password set in the secrets file.")
     msg = _message(email, secrets, recipients)
     with smtplib.SMTP_SSL(secrets.smtp_host, secrets.smtp_port, timeout=60) as s:
         s.login(secrets.smtp_user, secrets.smtp_password)
-        s.send_message(msg, from_addr=secrets.smtp_user,
-                       to_addrs=sorted(set(recipients) | {secrets.smtp_user}))
+        refused = s.send_message(msg, from_addr=secrets.smtp_user,
+                                 to_addrs=sorted(set(recipients) | {secrets.smtp_user}))
+        # Before the `with` ends: its QUIT can still fail after the mail went out.
+        if month:
+            mark_sent(month)
+        if refused:
+            print(f"The mail server refused {len(refused)} recipient(s).")
+    return refused
 
 
 def send_plain(secrets: Secrets, to: str, subject: str, body: str) -> None:

@@ -1,6 +1,8 @@
 [Unit]
 Description=Fella Fund daily: refresh prices, rebuild and publish the site
 Documentation=file://%h/Code/fella-fund/README.md
+# After downtime both timers can fire at boot; they share the price cache and site/.
+After=fella-monthly.service
 OnFailure=fella-alert@%n.service
 
 [Service]

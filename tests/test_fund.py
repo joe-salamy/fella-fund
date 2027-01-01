@@ -146,3 +146,113 @@ def test_email_recipients_are_bcc_only(tmp_path):
     raw = msg.as_string()
     assert "a@example.com" not in raw and "b@example.com" not in raw
     assert "Content-ID: <chart>" in raw
+
+
+@pytest.fixture
+def monthly(monkeypatch, tmp_path):
+    """`fella monthly` for Dec 2026 on a fake mail server: (what it did, the server class)."""
+    import smtplib
+
+    from fella_fund import cli, newsletter
+
+    done = []
+    chart = tmp_path / "chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    class Smtp:
+        refused, quit_error = {}, None
+
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def login(self, *a): pass
+
+        def send_message(self, *a, **k):
+            done.append("send")
+            return self.refused
+
+        def __exit__(self, *a):
+            if self.quit_error:
+                raise self.quit_error
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", Smtp)
+    monkeypatch.setattr(newsletter, "SENT_LOG", tmp_path / "state" / "sent.json")
+    monkeypatch.setattr(newsletter, "render", lambda *a: {
+        "subject": "Hi", "html": "<img src='cid:chart'>", "chart": chart, "image": None, "month": "2026-12-01"})
+    monkeypatch.setattr(newsletter, "write_preview", lambda *a: "preview")
+    monkeypatch.setattr(cli, "OUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(cli, "_load", lambda args: (None, None, None))
+    monkeypatch.setattr(cli.config, "load_secrets", lambda: Secrets(
+        "me@example.com", "pw", "smtp.example.com", 465, "Managers",
+        ["a@example.com", "b@example.com"], "me@example.com", None, None))
+    monkeypatch.setattr(cli, "cmd_update", lambda args: None)
+    monkeypatch.setattr(cli, "cmd_build", lambda args: done.append("build"))
+    monkeypatch.setattr(cli, "cmd_publish", lambda args: done.append("publish"))
+    return done, Smtp
+
+
+def test_repeated_monthly_run_publishes_without_resending(monthly):
+    from fella_fund import cli
+
+    done, _ = monthly
+    cli.main(["monthly"])
+    cli.main(["monthly"])
+    assert done == ["send", "build", "publish", "build", "publish"]
+    with pytest.raises(SystemExit):
+        cli.main(["email", "--send"])
+    assert done.count("send") == 1
+
+
+def test_a_failed_quit_does_not_cause_a_second_send(monthly):
+    import smtplib
+
+    from fella_fund import cli
+
+    done, smtp = monthly
+    smtp.quit_error = smtplib.SMTPResponseException(421, b"closing")
+    with pytest.raises(smtplib.SMTPResponseException):
+        cli.main(["monthly"])
+    cli.main(["monthly"])
+    assert done == ["send", "build", "publish"]
+
+
+def test_refused_recipients_are_counted_but_not_named(monthly, capsys):
+    from fella_fund import cli
+
+    _, smtp = monthly
+    smtp.refused = {"b@example.com": (550, b"no such user")}
+    cli.main(["monthly"])
+    out = capsys.readouterr().out
+    assert "refused 1 recipient" in out and "Sent to 1 recipients." in out
+    assert "b@example.com" not in out
+
+
+@pytest.mark.parametrize("secrets, reason", [
+    (b'[smtp]\nuser = "me@example.com"\n', "Connection unexpectedly closed"),
+    (b'[smtp]\nuser = "me@example.com\napp_password = "hunter2"\n', "TOMLDecodeError"),
+    (b'[smtp]\napp_password = "hunter2"\n', "KeyError"),
+    (b'[smtp]\napp_password = "hunter2\xff"\n', "UnicodeDecodeError"),
+])
+def test_alert_goes_to_joe_inbox_when_the_email_fails(monkeypatch, tmp_path, capsys, secrets, reason):
+    import smtplib
+
+    from fella_fund import cli, config, newsletter
+
+    def closed(*a):
+        raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+
+    fake = tmp_path / "go" / "bin" / "joe-inbox"
+    fake.parent.mkdir(parents=True)
+    fake.write_text('#!/bin/sh\n{ echo "$@"; cat; } > "$HOME/alert"\n')
+    fake.chmod(0o755)
+    path = tmp_path / "secrets.toml"
+    path.write_bytes(secrets)
+    load = config.load_secrets
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(config, "load_secrets", lambda: load(path))
+    monkeypatch.setattr(newsletter, "send_plain", closed)
+
+    cli.main(["alert", "fella-monthly.service"])
+    alert = (tmp_path / "alert").read_text()
+    assert "Fella Fund: fella-monthly.service failed" in alert
+    assert reason in alert
+    assert "hunter2" not in alert + capsys.readouterr().out

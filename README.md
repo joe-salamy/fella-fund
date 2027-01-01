@@ -86,8 +86,11 @@ ticker has prices on Yahoo. You can also just edit `data/fellas.yaml` by hand.
    - `fella-daily.timer`: weekdays 6:30pm ET, refreshes and publishes the site.
    - `fella-monthly.timer`: the 1st at 8am PT, sends the newsletter, then publishes.
      `Persistent=true` catches up after downtime; the sent-log in
-     `~/.local/state/fella-fund/sent.json` prevents a double send.
-   - Any failure emails `alert_to` with the last 60 journal lines.
+     `~/.local/state/fella-fund/sent.json` prevents a double send. Before
+     restarting a failed run, check the mailbox's Sent folder: if the newsletter
+     is there but its month is not in the sent-log, a restart sends it again.
+   - Any failure emails `alert_to` with the last 60 journal lines. If that email
+     fails, the alert goes through `joe-inbox` instead.
 
 ## Files
 
